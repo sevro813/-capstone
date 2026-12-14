@@ -152,21 +152,29 @@ features = features.set_index("FIPS")
 # double-count.
 assert features.index.is_unique
 
-florida = features[
-    features["state_abbr"] == "FL"
-].copy()
-
-assert len(florida) == 67
-
-florida["county_key"] = normalize_county(
-    florida["county_name"]
+# Offer states represented in the national dataset, including DC when available.
+state_names = dict(zip(
+    "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split(),
+    "Alabama|Alaska|Arizona|Arkansas|California|Colorado|Connecticut|Delaware|District of Columbia|Florida|Georgia|Hawaii|Idaho|Illinois|Indiana|Iowa|Kansas|Kentucky|Louisiana|Maine|Maryland|Massachusetts|Michigan|Minnesota|Mississippi|Missouri|Montana|Nebraska|Nevada|New Hampshire|New Jersey|New Mexico|New York|North Carolina|North Dakota|Ohio|Oklahoma|Oregon|Pennsylvania|Rhode Island|South Carolina|South Dakota|Tennessee|Texas|Utah|Vermont|Virginia|Washington|West Virginia|Wisconsin|Wyoming".split("|")
+))
+state_options = sorted(features["state_abbr"].dropna().unique(), key=lambda code: state_names.get(code, code))
+selected_state = st.sidebar.selectbox(
+    "State", state_options,
+    index=state_options.index("FL") if "FL" in state_options else 0,
+    format_func=lambda code: state_names.get(code, code)
 )
+# Reset scenario controls when switching states to avoid carrying over removals.
+if st.session_state.get("scenario_state") != selected_state:
+    for key in list(st.session_state):
+        if key.startswith("remove_") or key in {"removed_libraries", "removed_colleges", "county_selection"}:
+            del st.session_state[key]
+    st.session_state.scenario_state = selected_state
 
-# Translate normalized county names into the same geographic identifiers used by the
-# model.
-county_lookup = dict(
-    zip(florida["county_key"], florida.index)
-)
+state_counties = features[features["state_abbr"] == selected_state].copy()
+state_counties["county_key"] = normalize_county(state_counties["county_name"])
+# Do not guess a county ID when normalized names are ambiguous.
+unique_counties = state_counties[~state_counties["county_key"].duplicated(keep=False)]
+county_lookup = dict(zip(unique_counties["county_key"], unique_counties.index))
 
 
 #### 5. PREPARE PUBLIC LIBRARY DATA
@@ -181,7 +189,7 @@ libraries["FIPS"] = normalize_county(
 # Restrict name-based matches to the study area to avoid matching identically named
 # counties elsewhere.
 libraries["FIPS"] = libraries["FIPS"].where(
-    libraries["STABR"] == "FL"
+    libraries["STABR"] == selected_state
 )
 
 # Keep facilities outside the selected area for distance calculations.
@@ -196,7 +204,7 @@ colleges["FIPS"] = standardize_fips(
 )
 
 colleges["FIPS"] = colleges["FIPS"].where(
-    colleges["STABBR"] == "FL"
+    colleges["STABBR"] == selected_state
 )
 
 
@@ -287,15 +295,22 @@ else:
 # Match the map polygons to the county IDs used in the analysis and check that the
 # expected number of boundaries is available.
 
-florida_boundaries = [
+state_boundaries = [
     feature
     for feature in county_boundaries["features"]
     if str(
         feature["properties"]["GEOID"]
-    ).zfill(5) in florida.index
+    ).zfill(5) in state_counties.index
 ]
 
-assert len(florida_boundaries) == 67
+# Report boundary vintage mismatches rather than silently dropping counties.
+matched_ids = {str(feature["properties"]["GEOID"]).zfill(5) for feature in state_boundaries}
+missing_boundaries = state_counties.index.difference(list(matched_ids))
+if len(missing_boundaries):
+    st.warning(f"{len(missing_boundaries)} counties lack matching map boundaries. Distance estimates for them are unavailable.")
+if not state_boundaries:
+    st.error("No matching county boundaries are available for this state.")
+    st.stop()
 
 
 #### 10. DISPLAY DATASET SUMMARY
@@ -305,19 +320,19 @@ assert len(florida_boundaries) == 67
 print("Reference year:", REFERENCE_YEAR)
 print("DDI year:", DDI_YEAR)
 
-print(f"Counties: {len(florida):,}")
+print(f"Counties: {len(state_counties):,}")
 
 print(
     f"Public libraries: "
-    f"{libraries['FIPS'].isin(florida.index).sum():,}"
+    f"{libraries['FIPS'].isin(state_counties.index).sum():,}"
 )
 
 print(
     f"Colleges and universities: "
-    f"{colleges['FIPS'].isin(florida.index).sum():,}"
+    f"{colleges['FIPS'].isin(state_counties.index).sum():,}"
 )
 
-print(f"County boundaries: {len(florida_boundaries):,}")
+print(f"County boundaries: {len(state_boundaries):,}")
 
 print("University method:", university_method)
 
@@ -365,8 +380,8 @@ for column in required_columns:
         errors="coerce"
     )
 
-florida = features[
-    features["state_abbr"] == "FL"
+state_counties = features[
+    features["state_abbr"] == selected_state
 ].copy()
 
 
@@ -547,7 +562,7 @@ baseline_readiness["Readiness"] = percentile_rank(
 
 county_points = {}
 
-for feature in florida_boundaries:
+for feature in state_boundaries:
 
     fips = str(
         feature["properties"]["GEOID"]
@@ -572,7 +587,7 @@ county_points = pd.DataFrame(
 
 # Align the distance origins with the county index used throughout the model.
 county_points = county_points.reindex(
-    florida.index
+    state_counties.index
 )
 
 
@@ -597,10 +612,11 @@ def calculate_distances(county_points, resources):
         ].to_numpy()
     )
 
+    valid_origins = county_points[["LATITUDE", "LONGITUD"]].notna().all(axis=1)
+    if not valid_origins.any():
+        return pd.Series(np.nan, index=county_points.index)
     county_coordinates = np.radians(
-        county_points[
-            ["LATITUDE", "LONGITUD"]
-        ].to_numpy()
+        county_points.loc[valid_origins, ["LATITUDE", "LONGITUD"]].to_numpy()
     )
 
     # Index facility coordinates for efficient nearest-neighbor searches on the sphere.
@@ -619,8 +635,8 @@ def calculate_distances(county_points, resources):
 
     return pd.Series(
         distances[:, 0] * 6371,
-        index=county_points.index
-    )
+        index=county_points.index[valid_origins]
+    ).reindex(county_points.index)
 
 
 #### 16. CALCULATE RESOURCE AVAILABILITY
@@ -633,14 +649,14 @@ def calculate_library_density(active_libraries):
     library_counts = (
         active_libraries.groupby("FIPS")
         .size()
-        .reindex(florida.index, fill_value=0)
+        .reindex(state_counties.index, fill_value=0)
     )
 
     # Use households as a temporary measure of availability.
 
     # Exclude nonpositive denominators to avoid division by zero.
-    households = florida["households"].where(
-        florida["households"] > 0
+    households = state_counties["households"].where(
+        state_counties["households"] > 0
     )
 
     library_density = (
@@ -683,13 +699,14 @@ removed_colleges = st.session_state.removed_colleges
 
 # Display readable county names while retaining FIPS codes as the selected values.
 selected_counties = st.sidebar.multiselect(
-    "Counties", list(florida.sort_values("county_name").index),
-    format_func=lambda fips: florida.loc[fips, "county_name"]
+    "Counties", list(state_counties.sort_values("county_name").index),
+    format_func=lambda fips: state_counties.loc[fips, "county_name"],
+    key="county_selection"
 )
 
 # An empty selection means all counties, rather than an empty map.
 def get_selected_counties():
-    return selected_counties or list(florida.index)
+    return selected_counties or list(state_counties.index)
 
 resource_search = st.sidebar.text_input("Find a library or college")
 
@@ -839,7 +856,7 @@ def calculate_scenario():
 
     # Start with the national baseline component scores for the study counties.
     modified_readiness = baseline_readiness.loc[
-        florida.index
+        state_counties.index
     ].copy()
 
     # Apply the estimated accessibility changes to the original scores.
@@ -891,7 +908,7 @@ def calculate_scenario():
 
     modified_readiness["Composite"] = (
         modified_readiness["Composite"]
-        .where(florida["has_ddi"] == 1)
+        .where(state_counties["has_ddi"] == 1)
     )
 
     # Use the original national distribution for comparison.
@@ -904,11 +921,11 @@ def calculate_scenario():
     )
 
     original_readiness = baseline_readiness.loc[
-        florida.index,
+        state_counties.index,
         "Readiness"
     ]
 
-    simulated_readiness = modified_readiness["Readiness"]
+    simulated_readiness = modified_readiness["Readiness"].where(county_points.notna().all(axis=1))
 
     # Resetting all facilities should return the original scores.
 
@@ -919,14 +936,14 @@ def calculate_scenario():
 
     # Collect the map, chart and table inputs in one county-indexed result table.
     results = pd.DataFrame({
-        "County": florida["county_name"],
-        "Published DDI": florida["ddi_score"],
+        "County": state_counties["county_name"],
+        "Published DDI": state_counties["ddi_score"],
         "Baseline Readiness": original_readiness,
         "Simulated Readiness": simulated_readiness,
         "Readiness Change": (
             simulated_readiness - original_readiness
         ),
-        "Average Literacy (Scaled)": florida["literacy_avg"],
+        "Average Literacy (Scaled)": state_counties["literacy_avg"],
         "Baseline Library Distance": baseline_library_distance,
         "Modified Library Distance": modified_library_distance,
         "Baseline University Distance": baseline_university_distance,
@@ -935,7 +952,7 @@ def calculate_scenario():
 
     # Retain individual component scores to explain which parts of the index changed.
     for component in ["Infrastructure", "Socioeconomic", "Library", "University"]:
-        results["Baseline " + component] = baseline_readiness.loc[florida.index, component]
+        results["Baseline " + component] = baseline_readiness.loc[state_counties.index, component]
         results["Simulated " + component] = modified_readiness[component]
 
     # Compare the original and remaining library counts.
@@ -943,13 +960,13 @@ def calculate_scenario():
     results["Baseline Libraries"] = (
         libraries.groupby("FIPS")
         .size()
-        .reindex(florida.index, fill_value=0)
+        .reindex(state_counties.index, fill_value=0)
     )
 
     results["Active Libraries"] = (
         active_libraries.groupby("FIPS")
         .size()
-        .reindex(florida.index, fill_value=0)
+        .reindex(state_counties.index, fill_value=0)
     )
 
     results["Removed Libraries"] = (
@@ -962,13 +979,13 @@ def calculate_scenario():
     results["Baseline Colleges"] = (
         colleges.groupby("FIPS")
         .size()
-        .reindex(florida.index, fill_value=0)
+        .reindex(state_counties.index, fill_value=0)
     )
 
     results["Active Colleges"] = (
         active_colleges.groupby("FIPS")
         .size()
-        .reindex(florida.index, fill_value=0)
+        .reindex(state_counties.index, fill_value=0)
     )
 
     results["Removed Colleges"] = (
@@ -1036,8 +1053,8 @@ def create_map(results, active_libraries, active_colleges):
 
     # Set the initial map view and use OpenStreetMap as the base tile layer.
     m = folium.Map(
-        location=[27.8, -81.7],
-        zoom_start=7,
+        location=county_points.dropna().mean().tolist(),
+        zoom_start=5,
         tiles="OpenStreetMap",
         prefer_canvas=True,
         control_scale=True
@@ -1065,7 +1082,7 @@ def create_map(results, active_libraries, active_colleges):
         "Modified University Distance"
     ]
 
-    for feature in florida_boundaries:
+    for feature in state_boundaries:
 
         fips = str(
             feature["properties"]["GEOID"]
@@ -1347,7 +1364,7 @@ selected_baseline = selected_results["Baseline Readiness"].mean()
 selected_modified = selected_results["Simulated Readiness"].mean()
 # Report the difference in percentile points, not a relative percentage change.
 readiness_change = selected_modified - selected_baseline
-st.caption(f"2024-centered assessment | Published DDI: {DDI_YEAR} | {university_method}")
+st.caption(f"{state_names.get(selected_state, selected_state)} | 2024-centered assessment | Published DDI: {DDI_YEAR} | {university_method}")
 st.caption("Accessibility estimates are approximate. Published DDI remains unchanged.")
 
 #### 27. INTERACTIVE MAP
@@ -1437,7 +1454,7 @@ with readme_tab:
 Explore county-level AI readiness and estimated changes in educational resource accessibility.
 
 ### How to use the dashboard
-Select counties, select facilities in the sidebar, and click Apply Removals. Reset All Resources restores the baseline. Map visibility controls do not remove facilities. Graphs and the summary update after applying removals.
+Select a state, select counties, select facilities in the sidebar, and click Apply Removals. Reset All Resources restores the baseline. Switching states resets removals. Scenario adjustments use the selected state as the local reference; national baseline percentiles remain fixed. Map visibility controls do not remove facilities. Graphs and the summary update after applying removals.
 
 ### Methodology
 The index combines reversed DDI infrastructure and socioeconomic percentiles, library distance and availability, and research university accessibility. Each component receives 25% weight. The composite is ranked against a fixed national baseline. Published DDI measures digital divide (higher is worse); readiness is a percentile (higher is better).
