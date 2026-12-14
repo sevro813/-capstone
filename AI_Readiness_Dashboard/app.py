@@ -1,1224 +1,1331 @@
+#### AI READINESS WORKING COPY
+# Import the tools for data cleaning, geographic calculations, mapping and the
+# Streamlit interface. Streamlit reruns this script when the user changes a control.
 
-import streamlit as st
-import pandas as pd
-import folium
 import json
 import html
+import numpy as np
+import pandas as pd
+import folium
+import streamlit as st
 
-from pathlib import Path
-from streamlit_folium import st_folium
 from folium.plugins import MarkerCluster
 from branca.colormap import LinearColormap
+from types import SimpleNamespace
+from streamlit_folium import st_folium
 
-# ==========================================
-# PAGE CONFIGURATION
-# ==========================================
+from sklearn.neighbors import BallTree
+from shapely.geometry import shape
 
-st.set_page_config(
-    page_title="AI Readiness Dashboard",
-    page_icon="🌐",
-    layout="wide"
-)
 
+st.set_page_config(page_title="AI Readiness Dashboard", layout="wide")
 st.title("AI Readiness Dashboard")
 
-st.caption(
-    "United States — Educational Resource Accessibility "
-    "and Adult Literacy"
+#### 1. SET DATASET REFERENCE YEARS
+# Use 2024 as the target year and keep the actual source years visible. These settings
+# document the data vintages; they do not filter or update the CSV files.
+
+REFERENCE_YEAR = 2024
+DDI_YEAR = 2018
+ACS_YEAR = 2024
+FCC_YEAR = 2025
+IMLS_YEAR = 2024
+IPEDS_YEAR = 2024
+PIAAC_YEARS = (2012, 2017)
+
+# Keep track of the years represented by the datasets.
+# The reference year does not change the original data.
+
+dataset_years = pd.DataFrame({
+    "Dataset": [
+        "Digital Divide Index",
+        "ACS",
+        "FCC Broadband",
+        "Public Libraries",
+        "Colleges and Universities",
+        "Adult Literacy"
+    ],
+    "Year": [
+        DDI_YEAR,
+        "2020-2024",
+        FCC_YEAR,
+        IMLS_YEAR,
+        "2024-2025",
+        "2012-2017"
+    ]
+})
+
+
+
+
+#### 2. LOAD DATASETS
+# Load the national county features, facility locations and county boundaries. Keep
+# geographic IDs as strings so leading zeros are not lost.
+
+# County modeling features
+
+features = pd.read_csv(
+    r"C:\Users\count\Desktop\CAPSTONE\Cleaned Dataset\model_county_features_scaled.csv",
+    dtype={"geoid": str},
+    low_memory=False
 )
 
-# ==========================================
-# FILE PATHS
-# ==========================================
+# Public libraries
 
-DATA_PATH = Path(__file__).resolve().parent / "data"
+libraries = pd.read_csv(
+    r"C:\Users\count\Desktop\CAPSTONE\pls_fy2024_csv\CSV\pls_fy24_outlet_pud24i.csv",
+    encoding="cp1252",
+    dtype={"LIBID": str},
+    low_memory=False
+)
 
-# ==========================================
-# STATE INFORMATION
-# ==========================================
+# Colleges and universities
 
-STATES = {
-    "AL": ("Alabama", "01"),
-    "AK": ("Alaska", "02"),
-    "AZ": ("Arizona", "04"),
-    "AR": ("Arkansas", "05"),
-    "CA": ("California", "06"),
-    "CO": ("Colorado", "08"),
-    "CT": ("Connecticut", "09"),
-    "DE": ("Delaware", "10"),
-    "DC": ("District of Columbia", "11"),
-    "FL": ("Florida", "12"),
-    "GA": ("Georgia", "13"),
-    "HI": ("Hawaii", "15"),
-    "ID": ("Idaho", "16"),
-    "IL": ("Illinois", "17"),
-    "IN": ("Indiana", "18"),
-    "IA": ("Iowa", "19"),
-    "KS": ("Kansas", "20"),
-    "KY": ("Kentucky", "21"),
-    "LA": ("Louisiana", "22"),
-    "ME": ("Maine", "23"),
-    "MD": ("Maryland", "24"),
-    "MA": ("Massachusetts", "25"),
-    "MI": ("Michigan", "26"),
-    "MN": ("Minnesota", "27"),
-    "MS": ("Mississippi", "28"),
-    "MO": ("Missouri", "29"),
-    "MT": ("Montana", "30"),
-    "NE": ("Nebraska", "31"),
-    "NV": ("Nevada", "32"),
-    "NH": ("New Hampshire", "33"),
-    "NJ": ("New Jersey", "34"),
-    "NM": ("New Mexico", "35"),
-    "NY": ("New York", "36"),
-    "NC": ("North Carolina", "37"),
-    "ND": ("North Dakota", "38"),
-    "OH": ("Ohio", "39"),
-    "OK": ("Oklahoma", "40"),
-    "OR": ("Oregon", "41"),
-    "PA": ("Pennsylvania", "42"),
-    "RI": ("Rhode Island", "44"),
-    "SC": ("South Carolina", "45"),
-    "SD": ("South Dakota", "46"),
-    "TN": ("Tennessee", "47"),
-    "TX": ("Texas", "48"),
-    "UT": ("Utah", "49"),
-    "VT": ("Vermont", "50"),
-    "VA": ("Virginia", "51"),
-    "WA": ("Washington", "53"),
-    "WV": ("West Virginia", "54"),
-    "WI": ("Wisconsin", "55"),
-    "WY": ("Wyoming", "56")
-}
+colleges = pd.read_csv(
+    r"C:\Users\count\Desktop\CAPSTONE\HD2024\college_details.csv",
+    encoding="utf-8-sig",
+    dtype={"UNITID": str, "COUNTYCD": str},
+    low_memory=False
+)
 
-# ==========================================
-# LOAD DATASETS
-# ==========================================
+# County geographic boundaries
 
-@st.cache_data
-def load_data():
+with open(
+    r"C:\Users\count\Desktop\CAPSTONE\AI_Readiness_Dashboard\data\us_county_boundaries.geojson",
+    encoding="utf-8"
+) as file:
+    county_boundaries = json.load(file)
 
-    libraries = pd.read_csv(
-        DATA_PATH / "us_libraries.csv",
-        dtype={"LIBID": str}
+
+#### 3. DATA CLEANING FUNCTIONS
+# Standardize county IDs to five digits and clean county names so the different sources
+# can be matched consistently.
+
+def standardize_fips(series):
+    return (
+        pd.to_numeric(series, errors="coerce")
+        .astype("Int64")
+        .astype("string")
+        .str.zfill(5)
     )
 
-    colleges = pd.read_csv(
-        DATA_PATH / "us_colleges.csv",
-        dtype={
-            "COUNTYCD": str,
-            "UNITID": str
-        }
-    )
-
-    literacy = pd.read_csv(
-        DATA_PATH / "us_adult_literacy.csv",
-        dtype={"FIPS": str}
-    )
-
-    with open(
-        DATA_PATH / "us_county_boundaries.geojson",
-        encoding="utf-8"
-    ) as f:
-
-        boundaries = json.load(f)
-
-    colleges["COUNTYCD"] = (
-        colleges["COUNTYCD"].str.zfill(5)
-    )
-
-    literacy["FIPS"] = (
-        literacy["FIPS"].str.zfill(5)
-    )
-
-    # Unique identifiers for individual resources
-    # LIBID alone may identify multiple outlets
-
-    libraries["RESOURCE_ID"] = (
-        "LIB_" + libraries.index.astype(str)
-    )
-
-    colleges["RESOURCE_ID"] = (
-        "COL_" + colleges.index.astype(str)
-    )
-
-    return libraries, colleges, literacy, boundaries
-
-
-try:
-
-    libraries, colleges, literacy, boundaries = load_data()
-
-except Exception as e:
-
-    st.error(f"Unable to load dashboard datasets: {e}")
-    st.stop()
-
-# ==========================================
-# SESSION STATE
-# ==========================================
-
-if "removed_libraries" not in st.session_state:
-
-    st.session_state.removed_libraries = set()
-
-if "removed_colleges" not in st.session_state:
-
-    st.session_state.removed_colleges = set()
-
-if "resource_version" not in st.session_state:
-
-    st.session_state.resource_version = 0
-
-# ==========================================
-# COUNTY REFERENCE TABLE
-# ==========================================
-
-county_records = []
-
-for feature in boundaries["features"]:
-
-    properties = feature["properties"]
-
-    county_records.append({
-        "FIPS": str(properties["GEOID"]).zfill(5),
-        "COUNTY": properties["NAME"],
-        "STATEFP": str(properties["STATEFP"]).zfill(2)
-    })
-
-county_reference = pd.DataFrame(county_records)
-
-# ==========================================
-# NORMALIZE COUNTY NAMES
-# ==========================================
 
 def normalize_county(series):
-
     return (
-        series.fillna("")
-        .astype(str)
+        series.astype("string")
         .str.upper()
         .str.strip()
-        .str.replace(
-            r"\s+(COUNTY|PARISH|BOROUGH|CENSUS AREA)$",
-            "",
-            regex=True
-        )
+        .str.replace(r"\s+COUNTY$", "", regex=True)
+        .str.replace(r"[^A-Z0-9]", "", regex=True)
     )
 
-# ==========================================
-# SIDEBAR: GEOGRAPHIC FILTERS
-# ==========================================
 
-st.sidebar.header("Geographic Filters")
+#### 4. PREPARE COUNTY DATA
+# Keep the national dataset for percentile comparisons and create a separate subset for
+# the study area. Check for duplicate county IDs before joining resources.
 
-state_options = ["All United States"] + sorted(
-    [value[0] for value in STATES.values()]
+features["FIPS"] = standardize_fips(features["geoid"])
+
+features = features.set_index("FIPS")
+
+assert features.index.is_unique
+
+florida = features[
+    features["state_abbr"] == "FL"
+].copy()
+
+assert len(florida) == 67
+
+florida["county_key"] = normalize_county(
+    florida["county_name"]
 )
 
-# Default dashboard to Florida
-
-selected_state = st.sidebar.selectbox(
-    "Select State",
-    state_options,
-    index=state_options.index("Florida")
+county_lookup = dict(
+    zip(florida["county_key"], florida.index)
 )
 
-filtered_libraries = libraries.copy()
-filtered_colleges = colleges.copy()
-filtered_literacy = literacy.copy()
-filtered_counties = county_reference.copy()
 
-selected_counties = []
+#### 5. PREPARE PUBLIC LIBRARY DATA
+# Match library county names to county IDs within the study area. Keep outside
+# facilities in the data so nearby resources across state lines can still be
+# considered.
 
-# ==========================================
-# STATE FILTER
-# ==========================================
+libraries["FIPS"] = normalize_county(
+    libraries["CNTY"]
+).map(county_lookup)
 
-if selected_state != "All United States":
+libraries["FIPS"] = libraries["FIPS"].where(
+    libraries["STABR"] == "FL"
+)
 
-    state_abbr = next(
-        key for key, value in STATES.items()
-        if value[0] == selected_state
+# Keep facilities outside the selected area for distance calculations.
+
+
+#### 6. PREPARE COLLEGE DATA
+# Use the county ID supplied by IPEDS for local counts. Locations outside the study
+# area remain available for the distance calculation.
+
+colleges["FIPS"] = standardize_fips(
+    colleges["COUNTYCD"]
+)
+
+colleges["FIPS"] = colleges["FIPS"].where(
+    colleges["STABBR"] == "FL"
+)
+
+
+#### 7. CLEAN RESOURCE LOCATIONS
+# Convert coordinates to numbers, exclude invalid locations and assign each facility a
+# unique ID for the removal controls.
+
+def clean_resources(dataframe, prefix):
+
+    dataframe = dataframe.copy()
+
+    dataframe["LATITUDE"] = pd.to_numeric(
+        dataframe["LATITUDE"],
+        errors="coerce"
     )
 
-    state_fips = STATES[state_abbr][1]
+    dataframe["LONGITUD"] = pd.to_numeric(
+        dataframe["LONGITUD"],
+        errors="coerce"
+    )
 
-    filtered_libraries = libraries[
-        libraries["STABR"] == state_abbr
+    valid = (
+        dataframe["LATITUDE"].between(18, 72)
+        & dataframe["LONGITUD"].between(-180, -60)
+    )
+
+    print(
+        f"{prefix}: {valid.sum():,} mapped, "
+        f"{(~valid).sum():,} excluded"
+    )
+
+    dataframe = (
+        dataframe.loc[valid]
+        .reset_index(drop=True)
+    )
+
+    dataframe["RESOURCE_ID"] = (
+        prefix + "_" + dataframe.index.astype(str)
+    )
+
+    return dataframe
+
+
+libraries = clean_resources(libraries, "LIB")
+
+colleges = clean_resources(colleges, "COL")
+
+
+#### 8. IDENTIFY RESEARCH UNIVERSITIES
+# Use the research classification field when present. If it is missing, the broader
+# college dataset is a temporary proxy, not an exact research university list.
+
+# Use research classifications when they are available.
+# Otherwise keep the college data as an accessibility proxy.
+
+if "CARNEGIERSCH" in colleges.columns:
+
+    research_codes = pd.to_numeric(
+        colleges["CARNEGIERSCH"],
+        errors="coerce"
+    )
+
+    colleges = colleges[
+        research_codes.isin([1, 2])
     ].copy()
 
-    filtered_colleges = colleges[
-        colleges["STABBR"] == state_abbr
-    ].copy()
-
-    filtered_literacy = literacy[
-        literacy["FIPS"].str[:2] == state_fips
-    ].copy()
-
-    filtered_counties = county_reference[
-        county_reference["STATEFP"] == state_fips
-    ].copy()
-
-    county_options = sorted(
-        filtered_counties["COUNTY"].unique()
-    )
-
-    # Select multiple counties simultaneously
-
-    selected_counties = st.sidebar.multiselect(
-        "Select Counties",
-        options=county_options,
-        default=[],
-        key=f"counties_{state_abbr}",
-        help="Leave empty to display the entire state."
-    )
-
-    # ======================================
-    # MULTIPLE COUNTY FILTER
-    # ======================================
-
-    if selected_counties:
-
-        filtered_counties = filtered_counties[
-            filtered_counties["COUNTY"].isin(
-                selected_counties
-            )
-        ].copy()
-
-        selected_fips = filtered_counties[
-            "FIPS"
-        ].tolist()
-
-        normalized_selected = normalize_county(
-            pd.Series(selected_counties)
-        ).tolist()
-
-        filtered_libraries = filtered_libraries[
-            normalize_county(
-                filtered_libraries["CNTY"]
-            ).isin(normalized_selected)
-        ].copy()
-
-        filtered_colleges = filtered_colleges[
-            filtered_colleges["COUNTYCD"].isin(
-                selected_fips
-            )
-        ].copy()
-
-        filtered_literacy = filtered_literacy[
-            filtered_literacy["FIPS"].isin(
-                selected_fips
-            )
-        ].copy()
-
-# ==========================================
-# BASELINE RESOURCE DATASETS
-# ==========================================
-
-baseline_libraries = filtered_libraries.copy()
-baseline_colleges = filtered_colleges.copy()
-
-# ==========================================
-# SIDEBAR: MAP LAYERS
-# ==========================================
-
-st.sidebar.divider()
-st.sidebar.header("Map Layers")
-
-show_libraries = st.sidebar.checkbox(
-    "Show Public Libraries",
-    value=True
-)
-
-show_colleges = st.sidebar.checkbox(
-    "Show Colleges and Universities",
-    value=True
-)
-
-show_literacy = st.sidebar.checkbox(
-    "Show Adult Literacy Heatmap",
-    value=True
-)
-
-show_boundaries = st.sidebar.checkbox(
-    "Show County Boundaries",
-    value=False
-)
-
-heatmap_opacity = st.sidebar.slider(
-    "Literacy Heatmap Opacity",
-    min_value=0.0,
-    max_value=1.0,
-    value=0.7,
-    step=0.1
-)
-
-# ==========================================
-# SIDEBAR: RESOURCE MANAGEMENT
-# ==========================================
-
-st.sidebar.divider()
-st.sidebar.header("Resource Management")
-
-st.sidebar.caption(
-    "Uncheck individual resources to simulate removal."
-)
-
-# Reset all resources across all geographic regions
-
-if st.sidebar.button(
-    "Reset All Resources",
-    use_container_width=True
-):
-
-    st.session_state.removed_libraries = set()
-    st.session_state.removed_colleges = set()
-    st.session_state.resource_version += 1
-
-    st.rerun()
-
-# ==========================================
-# RESOURCE MANAGEMENT FUNCTION
-# ==========================================
-
-def manage_resources(
-    dataframe,
-    resource_type,
-    name_column,
-    county_column,
-    state_key
-):
-
-    removed = st.session_state[state_key]
-
-    active_count = (
-        ~dataframe["RESOURCE_ID"].isin(removed)
-    ).sum()
-
-    with st.sidebar.expander(
-        f"{resource_type} ({active_count}/{len(dataframe)})",
-        expanded=False
-    ):
-
-        col1, col2 = st.columns(2)
-
-        resource_ids = set(
-            dataframe["RESOURCE_ID"]
-        )
-
-        # Restore resources in selected region
-
-        if col1.button(
-            "Select All",
-            key=f"select_all_{state_key}"
-        ):
-
-            removed.difference_update(resource_ids)
-
-            st.session_state.resource_version += 1
-            st.rerun()
-
-        # Remove resources in selected region
-
-        if col2.button(
-            "Remove All",
-            key=f"remove_all_{state_key}"
-        ):
-
-            removed.update(resource_ids)
-
-            st.session_state.resource_version += 1
-            st.rerun()
-
-        resource_search = st.text_input(
-            f"Find {resource_type.lower()}",
-            key=f"manage_search_{state_key}"
-        )
-
-        displayed = dataframe.copy()
-
-        if resource_search:
-
-            displayed = displayed[
-                displayed[name_column]
-                .astype(str)
-                .str.contains(
-                    resource_search,
-                    case=False,
-                    na=False,
-                    regex=False
-                )
-            ]
-
-        # Avoid thousands of individual widgets
-
-        if len(displayed) > 500:
-
-            st.info(
-                "Select additional geographic filters "
-                "or search for an institution to display "
-                "individual controls."
-            )
-
-            return
-
-        displayed = displayed.sort_values(
-            [county_column, name_column]
-        )
-
-        with st.container(height=350):
-
-            for _, row in displayed.iterrows():
-
-                resource_id = row["RESOURCE_ID"]
-
-                label = (
-                    f"{row[name_column]} — "
-                    f"{row[county_column]}, "
-                    f"{row['CITY']}"
-                )
-
-                checked = st.checkbox(
-                    label,
-                    value=resource_id not in removed,
-                    key=(
-                        f"{resource_id}_"
-                        f"{st.session_state.resource_version}"
-                    )
-                )
-
-                if checked:
-
-                    removed.discard(resource_id)
-
-                else:
-
-                    removed.add(resource_id)
-
-# ==========================================
-# INDIVIDUAL LIBRARY CONTROLS
-# ==========================================
-
-if selected_state != "All United States":
-
-    manage_resources(
-        baseline_libraries,
-        "Public Libraries",
-        "LIBNAME",
-        "CNTY",
-        "removed_libraries"
-    )
-
-    manage_resources(
-        baseline_colleges,
-        "Colleges and Universities",
-        "INSTNM",
-        "COUNTYNM",
-        "removed_colleges"
-    )
+    university_method = "Research classification proxy"
 
 else:
 
-    st.sidebar.info(
-        "Select a state to manage individual institutions."
+    university_method = "All postsecondary institutions proxy"
+
+    print(
+        "Research classifications are not available. "
+        "College accessibility will be used as a temporary proxy."
     )
 
-# ==========================================
-# ACTIVE RESOURCE DATASETS
-# ==========================================
 
-active_libraries = baseline_libraries[
-    ~baseline_libraries["RESOURCE_ID"].isin(
-        st.session_state.removed_libraries
+#### 9. SELECT COUNTY BOUNDARIES
+# Match the map polygons to the county IDs used in the analysis and check that the
+# expected number of boundaries is available.
+
+florida_boundaries = [
+    feature
+    for feature in county_boundaries["features"]
+    if str(
+        feature["properties"]["GEOID"]
+    ).zfill(5) in florida.index
+]
+
+assert len(florida_boundaries) == 67
+
+
+#### 10. DISPLAY DATASET SUMMARY
+# Report the source years and resource counts to help check that the inputs were loaded
+# correctly.
+
+print("Reference year:", REFERENCE_YEAR)
+print("DDI year:", DDI_YEAR)
+
+print(f"Counties: {len(florida):,}")
+
+print(
+    f"Public libraries: "
+    f"{libraries['FIPS'].isin(florida.index).sum():,}"
+)
+
+print(
+    f"Colleges and universities: "
+    f"{colleges['FIPS'].isin(florida.index).sum():,}"
+)
+
+print(f"County boundaries: {len(florida_boundaries):,}")
+
+print("University method:", university_method)
+
+
+#### 11. DEFINE READINESS FEATURES
+# Check that the county dataset contains the features needed for the index and convert
+# them to numeric values before ranking.
+
+MODEL_FEATURES = [
+    "ddi_infa",
+    "ddi_se",
+    "log_library_dist",
+    "libraries_per_10k",
+    "log_r1r2_dist"
+]
+
+required_columns = MODEL_FEATURES + [
+    "ddi_score",
+    "households",
+    "literacy_avg",
+    "has_ddi"
+]
+
+missing_columns = [
+    column
+    for column in required_columns
+    if column not in features.columns
+]
+
+if missing_columns:
+
+    raise ValueError(
+        f"Missing model columns: {missing_columns}"
     )
+
+for column in required_columns:
+
+    features[column] = pd.to_numeric(
+        features[column],
+        errors="coerce"
+    )
+
+florida = features[
+    features["state_abbr"] == "FL"
 ].copy()
 
-active_colleges = baseline_colleges[
-    ~baseline_colleges["RESOURCE_ID"].isin(
-        st.session_state.removed_colleges
+
+#### 12. CREATE PERCENTILE FUNCTIONS
+# Rank values on a 0–100 scale, reversing the direction for measures where lower is
+# better. Keep the original reference distribution fixed when evaluating a scenario.
+
+# Convert each feature to a national percentile.
+# Reverse the ranking when lower values are better.
+
+def percentile_rank(series, higher=True):
+
+    series = series.replace(
+        [np.inf, -np.inf],
+        np.nan
     )
-].copy()
 
-# Calculate removed resources
+    count = series.count()
 
-removed_library_count = (
-    len(baseline_libraries) - len(active_libraries)
-)
+    if count <= 1:
 
-removed_college_count = (
-    len(baseline_colleges) - len(active_colleges)
-)
+        return series.where(series.isna(), 50)
 
-# ==========================================
-# SIDEBAR: INSTITUTION SEARCH
-# ==========================================
+    return (
+        (series.rank(ascending=higher) - 1)
+        / (count - 1)
+        * 100
+    )
 
-st.sidebar.divider()
-st.sidebar.header("Map Search")
 
-search = st.sidebar.text_input(
-    "Search institution name"
-)
+# Compare modified values against the original distribution.
 
-map_libraries = active_libraries.copy()
-map_colleges = active_colleges.copy()
+def reference_rank(values, reference, higher=True):
 
-if search:
+    direction = 1 if higher else -1
 
-    map_libraries = map_libraries[
-        map_libraries["LIBNAME"]
-        .astype(str)
-        .str.contains(
-            search,
-            case=False,
-            na=False,
-            regex=False
+    reference = reference.replace(
+        [np.inf, -np.inf],
+        np.nan
+    )
+
+    reference_values = np.sort(
+        reference.dropna().to_numpy() * direction
+    )
+
+    if len(reference_values) == 0:
+
+        return pd.Series(
+            np.nan,
+            index=values.index
         )
-    ].copy()
 
-    map_colleges = map_colleges[
-        map_colleges["INSTNM"]
-        .astype(str)
-        .str.contains(
-            search,
-            case=False,
-            na=False,
-            regex=False
-        )
-    ].copy()
+    modified_values = values.to_numpy() * direction
 
-# ==========================================
-# FILTER COUNTY GEOMETRIES
-# ==========================================
+    left = np.searchsorted(
+        reference_values,
+        modified_values,
+        side="left"
+    )
 
-selected_fips = set(
-    filtered_counties["FIPS"]
+    right = np.searchsorted(
+        reference_values,
+        modified_values,
+        side="right"
+    )
+
+    percentiles = np.clip(
+        (left + right - 1)
+        / 2
+        * 100
+        / max(len(reference_values) - 1, 1),
+        0,
+        100
+    )
+
+    return pd.Series(
+        percentiles,
+        index=values.index
+    ).where(values.notna())
+
+
+#### 13. CALCULATE BASELINE AI READINESS
+# Build the four equally weighted components from the national county data. Combine the
+# library measures first, then rank the weighted composite to obtain the final
+# readiness percentile.
+
+baseline_readiness = pd.DataFrame(
+    index=features.index
 )
 
-filtered_boundaries = {
-    "type": "FeatureCollection",
-    "features": [
-        {
-            **feature,
-            "properties": feature["properties"].copy()
-        }
-        for feature in boundaries["features"]
-        if str(
-            feature["properties"]["GEOID"]
-        ).zfill(5) in selected_fips
+# Lower digital divide scores indicate better conditions.
+
+baseline_readiness["Infrastructure"] = percentile_rank(
+    features["ddi_infa"],
+    higher=False
+)
+
+baseline_readiness["Socioeconomic"] = percentile_rank(
+    features["ddi_se"],
+    higher=False
+)
+
+# Shorter distances and more libraries improve accessibility.
+
+baseline_readiness["Library Distance"] = percentile_rank(
+    features["log_library_dist"],
+    higher=False
+)
+
+baseline_readiness["Library Availability"] = percentile_rank(
+    features["libraries_per_10k"],
+    higher=True
+)
+
+baseline_readiness["Library Raw"] = baseline_readiness[
+    [
+        "Library Distance",
+        "Library Availability"
     ]
-}
+].mean(
+    axis=1,
+    skipna=False
+)
 
-# ==========================================
-# SUMMARY METRICS
-# ==========================================
+baseline_readiness["Library"] = percentile_rank(
+    baseline_readiness["Library Raw"]
+)
 
-st.subheader(selected_state)
+baseline_readiness["University"] = percentile_rank(
+    features["log_r1r2_dist"],
+    higher=False
+)
 
-if selected_counties:
+# Give each of the four components the same weight.
 
-    st.caption(
-        "Selected counties: "
-        + ", ".join(selected_counties)
+baseline_readiness["Composite"] = (
+    baseline_readiness["Infrastructure"] * 0.25
+    + baseline_readiness["Socioeconomic"] * 0.25
+    + baseline_readiness["Library"] * 0.25
+    + baseline_readiness["University"] * 0.25
+)
+
+baseline_readiness["Composite"] = (
+    baseline_readiness["Composite"]
+    .where(features["has_ddi"] == 1)
+)
+
+baseline_readiness["Readiness"] = percentile_rank(
+    baseline_readiness["Composite"]
+)
+
+
+
+
+#### 14. CREATE COUNTY REFERENCE POINTS
+# Choose one point inside each county polygon as the starting location for distance
+# estimates. This is a geographic approximation rather than a population-weighted
+# origin.
+
+# Use one representative point per county for now.
+# Population-weighted locations can be added later.
+
+county_points = {}
+
+for feature in florida_boundaries:
+
+    fips = str(
+        feature["properties"]["GEOID"]
+    ).zfill(5)
+
+    geometry = shape(feature["geometry"])
+
+    point = geometry.representative_point()
+
+    county_points[fips] = [
+        point.y,
+        point.x
+    ]
+
+county_points = pd.DataFrame(
+    county_points,
+    index=["LATITUDE", "LONGITUD"]
+).T
+
+county_points = county_points.reindex(
+    florida.index
+)
+
+
+#### 15. CALCULATE DISTANCE TO RESOURCES
+# Use a haversine BallTree to find the nearest remaining facility. Distances are
+# straight-line kilometers, not driving distances or travel times.
+
+def calculate_distances(county_points, resources):
+
+    if resources.empty:
+
+        return pd.Series(
+            np.inf,
+            index=county_points.index
+        )
+
+    resource_coordinates = np.radians(
+        resources[
+            ["LATITUDE", "LONGITUD"]
+        ].to_numpy()
     )
 
-metric1, metric2, metric3, metric4 = st.columns(4)
-
-metric1.metric(
-    "Active Public Libraries",
-    f"{len(active_libraries):,}",
-    delta=(
-        -removed_library_count
-        if removed_library_count else None
+    county_coordinates = np.radians(
+        county_points[
+            ["LATITUDE", "LONGITUD"]
+        ].to_numpy()
     )
-)
 
-metric2.metric(
-    "Active Postsecondary Institutions",
-    f"{len(active_colleges):,}",
-    delta=(
-        -removed_college_count
-        if removed_college_count else None
+    tree = BallTree(
+        resource_coordinates,
+        metric="haversine"
     )
-)
 
-metric3.metric(
-    "Counties with Literacy Data",
-    f"{filtered_literacy['LOW_LITERACY_PCT'].notna().sum():,}"
-)
-
-average_low_literacy = filtered_literacy[
-    "LOW_LITERACY_PCT"
-].mean()
-
-metric4.metric(
-    "Mean County Low Literacy",
-    (
-        f"{average_low_literacy:.1f}%"
-        if pd.notna(average_low_literacy)
-        else "N/A"
+    distances, indices = tree.query(
+        county_coordinates,
+        k=1
     )
+
+    # Convert the distances from radians to kilometers.
+
+    return pd.Series(
+        distances[:, 0] * 6371,
+        index=county_points.index
+    )
+
+
+#### 16. CALCULATE RESOURCE AVAILABILITY
+# Count libraries per 10,000 households as a temporary availability measure. Save the
+# original distances and density before any facilities are removed.
+
+def calculate_library_density(active_libraries):
+
+    library_counts = (
+        active_libraries.groupby("FIPS")
+        .size()
+        .reindex(florida.index, fill_value=0)
+    )
+
+    # Use households as a temporary measure of availability.
+
+    households = florida["households"].where(
+        florida["households"] > 0
+    )
+
+    library_density = (
+        library_counts / households * 10000
+    )
+
+    return library_density
+
+
+baseline_library_distance = calculate_distances(
+    county_points,
+    libraries
 )
 
-st.caption(
-    "Mean county low literacy is an unweighted average "
-    "of available county estimates."
+baseline_university_distance = calculate_distances(
+    county_points,
+    colleges
 )
 
-# ==========================================
-# BASELINE VS MODIFIED COMPARISON
-# ==========================================
+baseline_library_density = calculate_library_density(
+    libraries
+)
 
-with st.expander(
-    "Baseline vs Modified Resource Availability",
-    expanded=False
-):
 
-    comparison = pd.DataFrame({
-        "Resource": [
-            "Public Libraries",
-            "Postsecondary Institutions"
-        ],
-        "Baseline": [
-            len(baseline_libraries),
-            len(baseline_colleges)
-        ],
-        "Active": [
-            len(active_libraries),
-            len(active_colleges)
-        ],
-        "Removed": [
-            removed_library_count,
-            removed_college_count
-        ]
+ 
+#### 17. SELECT COUNTIES AND RESOURCES
+# Store applied removals in session state so they survive Streamlit reruns. County and
+# search filters control the visible choices; applying a selection preserves removals
+# outside those choices.
+
+if "removed_libraries" not in st.session_state:
+    st.session_state.removed_libraries = set()
+    st.session_state.removed_colleges = set()
+
+removed_libraries = st.session_state.removed_libraries
+removed_colleges = st.session_state.removed_colleges
+
+selected_counties = st.sidebar.multiselect(
+    "Counties", list(florida.sort_values("county_name").index),
+    format_func=lambda fips: florida.loc[fips, "county_name"]
+)
+
+def get_selected_counties():
+    return selected_counties or list(florida.index)
+
+resource_search = st.sidebar.text_input("Find a library or college")
+
+if st.sidebar.button("Reset All Resources"):
+    removed_libraries.clear()
+    removed_colleges.clear()
+    for key in list(st.session_state):
+        if key.startswith("remove_"):
+            del st.session_state[key]
+
+with st.sidebar.form("resource_removal"):
+    selected_resources = []
+    for dataframe, name_column, removed, label in [
+        (libraries, "LIBNAME", removed_libraries, "Public Libraries"),
+        (colleges, "INSTNM", removed_colleges, "Colleges and Universities")
+    ]:
+        subset = dataframe[dataframe["FIPS"].isin(get_selected_counties())]
+        subset = subset[subset[name_column].astype(str).str.contains(resource_search, case=False, regex=False)]
+        visible_ids = set(subset["RESOURCE_ID"])
+        with st.expander(label):
+            checked_ids = set()
+            with st.container(height=260):
+                for _, row in subset.sort_values(name_column).iterrows():
+                    resource_id = row["RESOURCE_ID"]
+                    if st.checkbox(f"{row[name_column]} - {row['CITY']}", value=resource_id in removed, key="remove_" + resource_id):
+                        checked_ids.add(resource_id)
+        selected_resources.append((removed, visible_ids, checked_ids))
+    if st.form_submit_button("Apply Removals"):
+        for removed, visible_ids, checked_ids in selected_resources:
+            removed.difference_update(visible_ids)
+            removed.update(checked_ids)
+
+#### 20. CREATE MAP CONTROLS
+# Let the user choose the displayed measure, polygon opacity and marker visibility.
+# Hiding a marker does not remove the facility from the model.
+
+map_selector = SimpleNamespace(value=st.sidebar.selectbox("Map Layer", ["Simulated Readiness", "Baseline Readiness", "Readiness Change", "Published DDI", "Average Literacy (Scaled)"]))
+opacity_slider = SimpleNamespace(value=st.sidebar.slider("Opacity", 0.0, 1.0, 0.7))
+show_libraries = SimpleNamespace(value=st.sidebar.checkbox("Show Public Libraries", True))
+show_colleges = SimpleNamespace(value=st.sidebar.checkbox("Show Colleges and Universities", True))
+show_removed = SimpleNamespace(value=st.sidebar.checkbox("Show Removed Resources", False))
+
+#### 23. CALCULATE MODIFIED AI READINESS
+# Exclude selected facilities and recalculate access. Use changes in local proxy
+# percentiles to adjust the national baseline components, leaving DDI inputs unchanged.
+# This is a scenario approximation, not a causal model.
+
+
+def calculate_scenario():
+
+    active_libraries = libraries[
+        ~libraries["RESOURCE_ID"].isin(removed_libraries)
+    ].copy()
+
+    active_colleges = colleges[
+        ~colleges["RESOURCE_ID"].isin(removed_colleges)
+    ].copy()
+
+    # Recalculate access after removing the selected facilities.
+
+    modified_library_distance = calculate_distances(
+        county_points,
+        active_libraries
+    )
+
+    modified_university_distance = calculate_distances(
+        county_points,
+        active_colleges
+    )
+
+    modified_library_density = calculate_library_density(
+        active_libraries
+    )
+
+    # Compare the original and modified accessibility measures.
+
+    baseline_library_distance_log = np.log1p(
+        baseline_library_distance
+    )
+
+    modified_library_distance_log = np.log1p(
+        modified_library_distance
+    )
+
+    baseline_university_distance_log = np.log1p(
+        baseline_university_distance
+    )
+
+    modified_university_distance_log = np.log1p(
+        modified_university_distance
+    )
+
+    library_distance_change = (
+        reference_rank(
+            modified_library_distance_log,
+            baseline_library_distance_log,
+            higher=False
+        )
+        - reference_rank(
+            baseline_library_distance_log,
+            baseline_library_distance_log,
+            higher=False
+        )
+    )
+
+    library_density_change = (
+        reference_rank(
+            modified_library_density,
+            baseline_library_density,
+            higher=True
+        )
+        - reference_rank(
+            baseline_library_density,
+            baseline_library_density,
+            higher=True
+        )
+    )
+
+    university_distance_change = (
+        reference_rank(
+            modified_university_distance_log,
+            baseline_university_distance_log,
+            higher=False
+        )
+        - reference_rank(
+            baseline_university_distance_log,
+            baseline_university_distance_log,
+            higher=False
+        )
+    )
+
+    modified_readiness = baseline_readiness.loc[
+        florida.index
+    ].copy()
+
+    # Apply the estimated accessibility changes to the original scores.
+
+    modified_readiness["Library Distance"] = (
+        modified_readiness["Library Distance"]
+        + library_distance_change
+    ).clip(0, 100)
+
+    modified_readiness["Library Availability"] = (
+        modified_readiness["Library Availability"]
+        + library_density_change
+    ).clip(0, 100)
+
+    modified_readiness["Library Raw"] = (
+        modified_readiness[
+            [
+                "Library Distance",
+                "Library Availability"
+            ]
+        ].mean(
+            axis=1,
+            skipna=False
+        )
+    )
+
+    modified_readiness["Library"] = reference_rank(
+        modified_readiness["Library Raw"],
+        baseline_readiness["Library Raw"]
+    )
+
+    modified_readiness["University"] = (
+        modified_readiness["University"]
+        + university_distance_change
+    ).clip(0, 100)
+
+    # Leave infrastructure and socioeconomic conditions unchanged.
+
+    modified_readiness["Composite"] = (
+        modified_readiness["Infrastructure"] * 0.25
+        + modified_readiness["Socioeconomic"] * 0.25
+        + modified_readiness["Library"] * 0.25
+        + modified_readiness["University"] * 0.25
+    )
+
+    modified_readiness["Composite"] = (
+        modified_readiness["Composite"]
+        .where(florida["has_ddi"] == 1)
+    )
+
+    # Use the original national distribution for comparison.
+
+    modified_readiness["Readiness"] = reference_rank(
+        modified_readiness["Composite"],
+        baseline_readiness["Composite"]
+    )
+
+    original_readiness = baseline_readiness.loc[
+        florida.index,
+        "Readiness"
+    ]
+
+    simulated_readiness = modified_readiness["Readiness"]
+
+    # Resetting all facilities should return the original scores.
+
+    if not removed_libraries and not removed_colleges:
+
+        simulated_readiness = original_readiness.copy()
+
+    results = pd.DataFrame({
+        "County": florida["county_name"],
+        "Published DDI": florida["ddi_score"],
+        "Baseline Readiness": original_readiness,
+        "Simulated Readiness": simulated_readiness,
+        "Readiness Change": (
+            simulated_readiness - original_readiness
+        ),
+        "Average Literacy (Scaled)": florida["literacy_avg"],
+        "Baseline Library Distance": baseline_library_distance,
+        "Modified Library Distance": modified_library_distance,
+        "Baseline University Distance": baseline_university_distance,
+        "Modified University Distance": modified_university_distance
     })
 
-    st.dataframe(
-        comparison,
-        hide_index=True,
-        use_container_width=True
+    for component in ["Infrastructure", "Socioeconomic", "Library", "University"]:
+        results["Baseline " + component] = baseline_readiness.loc[florida.index, component]
+        results["Simulated " + component] = modified_readiness[component]
+
+    # Compare the original and remaining library counts.
+
+    results["Baseline Libraries"] = (
+        libraries.groupby("FIPS")
+        .size()
+        .reindex(florida.index, fill_value=0)
     )
 
-    st.bar_chart(
-        comparison.set_index("Resource")[
-            ["Baseline", "Active"]
-        ]
+    results["Active Libraries"] = (
+        active_libraries.groupby("FIPS")
+        .size()
+        .reindex(florida.index, fill_value=0)
     )
 
-    st.caption(
-        "Resource removal changes availability counts. "
-        "It does not yet predict changes in literacy "
-        "or AI readiness."
+    results["Removed Libraries"] = (
+        results["Baseline Libraries"]
+        - results["Active Libraries"]
     )
 
-# ==========================================
-# CREATE MAP
-# ==========================================
+    # Compare the original and remaining college counts.
 
-m = folium.Map(
-    location=[39.8283, -98.5795],
-    zoom_start=4,
-    tiles="OpenStreetMap",
-    prefer_canvas=True,
-    control_scale=True
-)
-
-# ==========================================
-# ZOOM TO SELECTED REGION
-# ==========================================
-
-if selected_state != "All United States":
-
-    if filtered_boundaries["features"]:
-
-        bounds = folium.GeoJson(
-            filtered_boundaries
-        ).get_bounds()
-
-        m.fit_bounds(bounds)
-
-# ==========================================
-# ADULT LITERACY LOOKUPS
-# ==========================================
-
-literacy_lookup = filtered_literacy.set_index(
-    "FIPS"
-)["LOW_LITERACY_PCT"].to_dict()
-
-average_lookup = filtered_literacy.set_index(
-    "FIPS"
-)["Lit_A"].to_dict()
-
-level2_lookup = filtered_literacy.set_index(
-    "FIPS"
-)["LEVEL_2_PCT"].to_dict()
-
-level3_lookup = filtered_literacy.set_index(
-    "FIPS"
-)["LEVEL_3_PLUS_PCT"].to_dict()
-
-def clean_value(value):
-
-    return float(value) if pd.notna(value) else None
-
-# ==========================================
-# ATTACH LITERACY DATA TO GEOMETRIES
-# ==========================================
-
-for feature in filtered_boundaries["features"]:
-
-    properties = feature["properties"]
-
-    fips = str(properties["GEOID"]).zfill(5)
-
-    properties["LOW_LITERACY_PCT"] = clean_value(
-        literacy_lookup.get(fips)
+    results["Baseline Colleges"] = (
+        colleges.groupby("FIPS")
+        .size()
+        .reindex(florida.index, fill_value=0)
     )
 
-    properties["AVERAGE_LITERACY"] = clean_value(
-        average_lookup.get(fips)
+    results["Active Colleges"] = (
+        active_colleges.groupby("FIPS")
+        .size()
+        .reindex(florida.index, fill_value=0)
     )
 
-    properties["LEVEL_2_PCT"] = clean_value(
-        level2_lookup.get(fips)
+    results["Removed Colleges"] = (
+        results["Baseline Colleges"]
+        - results["Active Colleges"]
     )
 
-    properties["LEVEL_3_PLUS_PCT"] = clean_value(
-        level3_lookup.get(fips)
+    return results, active_libraries, active_colleges
+
+
+#### 24. CREATE MAP COLOR SCALES
+# Use green for higher readiness and lower digital divide. Use a separate diverging
+# scale for changes so losses and gains are easy to distinguish.
+
+def create_color_scale():
+
+    if map_selector.value == "Readiness Change":
+
+        return LinearColormap(
+            colors=["red", "white", "green"],
+            vmin=-5,
+            vmax=5,
+            caption="Readiness Change"
+        )
+
+    elif map_selector.value == "Average Literacy (Scaled)":
+
+        return LinearColormap(
+            colors=["red", "yellow", "green"],
+            vmin=-3,
+            vmax=3,
+            caption="Standardized Average Adult Literacy"
+        )
+
+    elif map_selector.value == "Published DDI":
+
+        return LinearColormap(
+            colors=["green", "yellow", "red"],
+            vmin=0,
+            vmax=100,
+            caption=f"Published DDI ({DDI_YEAR})"
+        )
+
+    return LinearColormap(
+        colors=["red", "yellow", "green"],
+        vmin=0,
+        vmax=100,
+        caption=map_selector.value
     )
 
-# ==========================================
-# ADULT LITERACY COLOR SCALE
-# ==========================================
 
-color_scale = LinearColormap(
-    colors=["green", "yellow", "red"],
-    vmin=0,
-    vmax=30,
-    caption="Adults at or Below Literacy Level 1 (%)"
-)
+#### 25. CREATE INTERACTIVE MAP
+# Join the scenario results to county polygons and add facility markers. Only selected
+# counties are displayed, although the scenario calculations cover the full study area.
 
-def literacy_style(feature):
+def create_map(results, active_libraries, active_colleges):
 
-    value = feature["properties"]["LOW_LITERACY_PCT"]
+    selected_counties = get_selected_counties()
 
-    return {
-        "fillColor": (
-            color_scale(value)
-            if value is not None
-            else "gray"
-        ),
-        "color": "#555555",
-        "weight": 0.5,
-        "fillOpacity": heatmap_opacity
+    m = folium.Map(
+        location=[27.8, -81.7],
+        zoom_start=7,
+        tiles="OpenStreetMap",
+        prefer_canvas=True,
+        control_scale=True
+    )
+
+    color_scale = create_color_scale()
+
+    selected_features = []
+
+    map_columns = [
+        "Published DDI",
+        "Baseline Readiness",
+        "Simulated Readiness",
+        "Readiness Change",
+        "Average Literacy (Scaled)",
+        "Baseline Libraries",
+        "Active Libraries",
+        "Removed Libraries",
+        "Baseline Colleges",
+        "Active Colleges",
+        "Removed Colleges",
+        "Baseline University Distance",
+        "Modified University Distance"
+    ]
+
+    for feature in florida_boundaries:
+
+        fips = str(
+            feature["properties"]["GEOID"]
+        ).zfill(5)
+
+        if fips not in selected_counties:
+
+            continue
+
+        properties = feature["properties"].copy()
+
+        for column in map_columns:
+
+            value = results.loc[fips, column]
+
+            properties[column] = (
+                round(float(value), 3)
+                if pd.notna(value) and np.isfinite(value)
+                else None
+            )
+
+        selected_features.append({
+            **feature,
+            "properties": properties
+        })
+
+    selected_boundaries = {
+        "type": "FeatureCollection",
+        "features": selected_features
     }
 
-# ==========================================
-# ADULT LITERACY HEATMAP
-# ==========================================
 
-if show_literacy and filtered_boundaries["features"]:
+    #### COUNTY HEATMAP STYLING
+    # Choose each polygon color from the selected metric and show missing values in
+    # gray.
 
-    folium.GeoJson(
-        filtered_boundaries,
-        name="Adult Literacy Heatmap",
+    def county_style(feature):
 
-        style_function=literacy_style,
+        value = feature["properties"][map_selector.value]
+
+        return {
+            "fillColor": (
+                color_scale(value)
+                if value is not None
+                else "gray"
+            ),
+            "color": "#555555",
+            "weight": 1,
+            "fillOpacity": opacity_slider.value
+        }
+
+
+    #### COUNTY HEATMAP
+    # Attach the county results to hover tooltips so the user can inspect individual
+    # scores and resource counts.
+
+    county_layer = folium.GeoJson(
+        selected_boundaries,
+        name=map_selector.value,
+        style_function=county_style,
 
         highlight_function=lambda feature: {
-            "weight": 2,
-            "color": "black"
+            "weight": 3,
+            "color": "black",
+            "fillOpacity": 0.85
         },
 
         tooltip=folium.GeoJsonTooltip(
-            fields=[
-                "NAME",
-                "GEOID",
-                "LOW_LITERACY_PCT",
-                "LEVEL_2_PCT",
-                "LEVEL_3_PLUS_PCT",
-                "AVERAGE_LITERACY"
-            ],
+            fields=["NAME"] + map_columns,
 
             aliases=[
                 "County:",
-                "County FIPS:",
-                "Level 1 or Below (%):",
-                "Level 2 (%):",
-                "Level 3 or Above (%):",
-                "Average Literacy Score:"
+                "Published DDI:",
+                "Baseline Readiness:",
+                "Simulated Readiness:",
+                "Readiness Change:",
+                "Average Literacy (Scaled):",
+                "Original Libraries:",
+                "Active Libraries:",
+                "Removed Libraries:",
+                "Original Colleges:",
+                "Active Colleges:",
+                "Removed Colleges:",
+                "Original university distance (km):",
+                "Modified university distance (km):"
             ],
 
             sticky=True
         )
-
     ).add_to(m)
+
+    if selected_features:
+
+        m.fit_bounds(county_layer.get_bounds())
 
     color_scale.add_to(m)
 
-# ==========================================
-# COUNTY BOUNDARIES
-# ==========================================
 
-if show_boundaries and filtered_boundaries["features"]:
+    #### PUBLIC LIBRARY MARKERS
+    # Group active library markers to reduce clutter and show facility details in
+    # popups.
 
-    folium.GeoJson(
-        filtered_boundaries,
-        name="County Boundaries",
+    if show_libraries.value:
 
-        style_function=lambda feature: {
-            "fillOpacity": 0,
-            "color": "black",
-            "weight": 1
-        }
+        library_cluster = MarkerCluster(
+            name="Public Libraries",
+            options={
+                "chunkedLoading": True,
+                "removeOutsideVisibleBounds": True,
+                "maxClusterRadius": 60
+            }
+        ).add_to(m)
 
-    ).add_to(m)
+        displayed_libraries = active_libraries[
+            active_libraries["FIPS"].isin(selected_counties)
+        ]
 
-# ==========================================
-# PUBLIC LIBRARY MARKERS
-# ==========================================
+        for _, row in displayed_libraries.iterrows():
 
-if show_libraries:
-
-    library_cluster = MarkerCluster(
-        name="Public Libraries",
-        options={
-            "chunkedLoading": True,
-            "removeOutsideVisibleBounds": True,
-            "maxClusterRadius": 60
-        }
-    ).add_to(m)
-
-    for row in map_libraries.itertuples(index=False):
-
-        popup = folium.Popup(
-            f"""
-            <b>{html.escape(str(row.LIBNAME))}</b><br>
-            Type: Public Library<br>
-            State: {html.escape(str(row.STABR))}<br>
-            County: {html.escape(str(row.CNTY))}<br>
-            City: {html.escape(str(row.CITY))}<br>
-            Address: {html.escape(str(row.ADDRESS))}
-            """,
-            max_width=300
-        )
-
-        folium.Marker(
-            location=[
-                row.LATITUDE,
-                row.LONGITUD
-            ],
-
-            popup=popup,
-            tooltip=html.escape(str(row.LIBNAME)),
-
-            icon=folium.Icon(
-                color="blue",
-                icon="book"
+            popup = folium.Popup(
+                f"""
+                <b>{html.escape(str(row['LIBNAME']))}</b>
+                <br>Type: Public Library
+                <br>County: {html.escape(str(row['CNTY']))}
+                <br>City: {html.escape(str(row['CITY']))}
+                <br>Address: {html.escape(str(row['ADDRESS']))}
+                """,
+                max_width=300
             )
 
-        ).add_to(library_cluster)
+            folium.Marker(
+                location=[
+                    row["LATITUDE"],
+                    row["LONGITUD"]
+                ],
+                popup=popup,
+                tooltip=html.escape(str(row["LIBNAME"])),
+                icon=folium.Icon(
+                    color="blue",
+                    icon="book",
+                    prefix="fa"
+                )
+            ).add_to(library_cluster)
 
-# ==========================================
-# COLLEGE AND UNIVERSITY MARKERS
-# ==========================================
 
-if show_colleges:
+    #### COLLEGE AND UNIVERSITY MARKERS
+    # Display active institutions using a separate marker layer so they can be
+    # distinguished from libraries.
 
-    college_cluster = MarkerCluster(
-        name="Colleges and Universities",
-        options={
-            "chunkedLoading": True,
-            "removeOutsideVisibleBounds": True,
-            "maxClusterRadius": 60
-        }
+    if show_colleges.value:
+
+        college_cluster = MarkerCluster(
+            name="Colleges and Universities",
+            options={
+                "chunkedLoading": True,
+                "removeOutsideVisibleBounds": True,
+                "maxClusterRadius": 60
+            }
+        ).add_to(m)
+
+        displayed_colleges = active_colleges[
+            active_colleges["FIPS"].isin(selected_counties)
+        ]
+
+        for _, row in displayed_colleges.iterrows():
+
+            popup = folium.Popup(
+                f"""
+                <b>{html.escape(str(row['INSTNM']))}</b>
+                <br>Type: Postsecondary Institution
+                <br>County: {html.escape(str(row['COUNTYNM']))}
+                <br>City: {html.escape(str(row['CITY']))}
+                <br>Address: {html.escape(str(row['ADDR']))}
+                """,
+                max_width=300
+            )
+
+            folium.Marker(
+                location=[
+                    row["LATITUDE"],
+                    row["LONGITUD"]
+                ],
+                popup=popup,
+                tooltip=html.escape(str(row["INSTNM"])),
+                icon=folium.Icon(
+                    color="purple",
+                    icon="graduation-cap",
+                    prefix="fa"
+                )
+            ).add_to(college_cluster)
+
+
+    #### REMOVED RESOURCE MARKERS
+    # Keep removed facilities available as an optional red marker layer for checking
+    # the scenario.
+
+    removed_cluster = MarkerCluster(
+        name="Removed Resources",
+        show=show_removed.value
     ).add_to(m)
 
-    for row in map_colleges.itertuples(index=False):
+    removed_library_rows = libraries[
+        libraries["RESOURCE_ID"].isin(removed_libraries)
+        & libraries["FIPS"].isin(selected_counties)
+    ]
 
-        popup = folium.Popup(
-            f"""
-            <b>{html.escape(str(row.INSTNM))}</b><br>
-            Type: Postsecondary Institution<br>
-            State: {html.escape(str(row.STABBR))}<br>
-            County: {html.escape(str(row.COUNTYNM))}<br>
-            City: {html.escape(str(row.CITY))}<br>
-            Address: {html.escape(str(row.ADDR))}
-            """,
-            max_width=300
-        )
+    removed_college_rows = colleges[
+        colleges["RESOURCE_ID"].isin(removed_colleges)
+        & colleges["FIPS"].isin(selected_counties)
+    ]
+
+    for _, row in removed_library_rows.iterrows():
 
         folium.Marker(
             location=[
-                row.LATITUDE,
-                row.LONGITUD
+                row["LATITUDE"],
+                row["LONGITUD"]
             ],
-
-            popup=popup,
-            tooltip=html.escape(str(row.INSTNM)),
-
+            tooltip=(
+                "Removed: "
+                + html.escape(str(row["LIBNAME"]))
+            ),
             icon=folium.Icon(
-                color="purple",
-                icon="graduation-cap",
+                color="red",
+                icon="times",
                 prefix="fa"
             )
+        ).add_to(removed_cluster)
 
-        ).add_to(college_cluster)
+    for _, row in removed_college_rows.iterrows():
 
-# ==========================================
-# MAP LAYER CONTROLS
-# ==========================================
+        folium.Marker(
+            location=[
+                row["LATITUDE"],
+                row["LONGITUD"]
+            ],
+            tooltip=(
+                "Removed: "
+                + html.escape(str(row["INSTNM"]))
+            ),
+            icon=folium.Icon(
+                color="red",
+                icon="times",
+                prefix="fa"
+            )
+        ).add_to(removed_cluster)
 
-folium.LayerControl(
-    collapsed=False
-).add_to(m)
 
-# ==========================================
-# DISPLAY MAP
-# ==========================================
+    #### MAP LAYER CONTROLS
+    # Allow map layers to be toggled independently without changing the applied
+    # removals.
 
-st_folium(
-    m,
-    height=650,
-    use_container_width=True,
-    returned_objects=[]
-)
+    folium.LayerControl(
+        collapsed=False
+    ).add_to(m)
 
-# ==========================================
-# MAP LEGEND
-# ==========================================
+    return m
 
-legend1, legend2, legend3 = st.columns(3)
 
-legend1.markdown("🔵 **Public Libraries**")
 
-legend2.markdown("🟣 **Colleges and Universities**")
+#### 26. DISPLAY SCENARIO RESULTS
+# Calculate the current scenario and subset the results for the selected counties.
+# Summary scores are unweighted county means, not population-weighted state scores.
 
-legend3.markdown("🟢 → 🟡 → 🔴 **Low Literacy Rate**")
+results, active_libraries, active_colleges = calculate_scenario()
+selected_results = results.loc[get_selected_counties()]
+selected_baseline = selected_results["Baseline Readiness"].mean()
+selected_modified = selected_results["Simulated Readiness"].mean()
+readiness_change = selected_modified - selected_baseline
+st.caption(f"2024-centered assessment | Published DDI: {DDI_YEAR} | {university_method}")
+st.caption("Accessibility estimates are approximate. Published DDI remains unchanged.")
 
-# ==========================================
-# DATA TABLES
-# ==========================================
+#### 27. INTERACTIVE MAP
+# Render the map first, immediately below the dashboard heading and source-year
+# captions.
 
-st.divider()
-st.subheader("Regional Data Explorer")
+m = create_map(results, active_libraries, active_colleges)
+st_folium(m, height=650, use_container_width=True, returned_objects=[])
 
-library_tab, college_tab, literacy_tab, removed_tab = st.tabs([
-    "Public Libraries",
-    "Colleges and Universities",
-    "Adult Literacy",
-    "Removed Resources"
+#### 28. SCENARIO SUMMARY
+# Show baseline and simulated readiness with progress bars, then compare estimated
+# resource distances. Keep the published DDI separate because the scenario does not
+# change it.
+
+with st.container(border=True):
+    st.subheader("Scenario Summary")
+    st.write(str(selected_results["County"].iloc[0]) if len(selected_results) == 1 else f"{len(selected_results)} counties — unweighted county means")
+    st.caption(f"{selected_results['Removed Colleges'].sum():,} colleges and {selected_results['Removed Libraries'].sum():,} libraries removed in selected counties")
+    for label, score in [("Baseline AI Readiness", selected_baseline), ("Simulated AI Readiness", selected_modified)]:
+        st.metric(label, f"{score:.3f} / 100", delta=f"{readiness_change:+.3f} points" if label.startswith("Simulated") else None)
+        if np.isfinite(score):
+            st.progress(float(np.clip(score / 100, 0, 1)))
+    for resource in ["University", "Library"]:
+        st.divider()
+        st.write(f"**Estimated distance to nearest {resource.lower()}**")
+        before = selected_results[f"Baseline {resource} Distance"].mean()
+        after = selected_results[f"Modified {resource} Distance"].mean()
+        left, right = st.columns(2)
+        left.metric("Before removal", f"{before:.2f} km")
+        right.metric("After removal", f"{after:.2f} km")
+        if np.isfinite(before) and np.isfinite(after) and before > 0:
+            change = (after / before - 1) * 100
+            st.caption(f"Distance change: {change:+.1f}%")
+    st.divider()
+    st.metric(f"Published DDI ({DDI_YEAR}) — unchanged", f"{selected_results['Published DDI'].mean():.2f}")
+
+#### 29. GRAPHS AND DOCUMENTATION
+# Use the same scenario results for the comparison charts, component breakdown,
+# downloadable county data and README.
+
+scenario_tab, components_tab, data_tab, readme_tab = st.tabs([
+    "Scenario Analysis", "Model Breakdown", "County Data", "README"
 ])
+with scenario_tab:
+    # Compare the same counties before and after applying the removals.
+    st.subheader("Baseline vs simulated readiness")
+    st.bar_chart(selected_results.set_index("County")[["Baseline Readiness", "Simulated Readiness"]])
+    for resource in ["University", "Library"]:
+        st.subheader(f"{resource} accessibility (km)")
+        st.bar_chart(selected_results.set_index("County")[[f"Baseline {resource} Distance", f"Modified {resource} Distance"]].replace([np.inf, -np.inf], np.nan))
+    st.subheader("Readiness change across all counties")
+    st.caption("Includes neighboring counties, even when they are not selected.")
+    st.bar_chart(results.sort_values("Readiness Change").set_index("County")[["Readiness Change"]])
+with components_tab:
+    # Show the component scores separately from the final national percentile.
+    st.subheader("Four equally weighted components")
+    component_names = ["Infrastructure", "Socioeconomic", "Library", "University"]
+    component_scores = pd.DataFrame({
+        "Baseline": [selected_results["Baseline " + name].mean() for name in component_names],
+        "Simulated": [selected_results["Simulated " + name].mean() for name in component_names],
+        "Weight (%)": [25] * 4
+    }, index=component_names)
+    st.bar_chart(component_scores[["Baseline", "Simulated"]])
+    st.dataframe(component_scores.round(3))
+    st.caption("The weighted composite is converted to a national percentile; component changes do not directly equal final percentile changes.")
+with data_tab:
+    # Export either the selected counties or the full scenario results.
+    st.dataframe(selected_results.round(3))
+    st.download_button("Download selected results", selected_results.to_csv(), "readiness_results.csv")
+    st.download_button("Download all county results", results.to_csv(), "all_county_results.csv")
+with readme_tab:
+    # Keep instructions, source links and modeling limitations in the dashboard.
+    st.header("README — AI Readiness Dashboard")
+    st.markdown("""### Purpose
+Explore county-level AI readiness and estimated changes in educational resource accessibility.
 
-# ==========================================
-# LIBRARY DATA TABLE
-# ==========================================
+### How to use the dashboard
+Select counties, select facilities in the sidebar, and click Apply Removals. Reset All Resources restores the baseline. Map visibility controls do not remove facilities. Graphs and the summary update after applying removals.
 
-with library_tab:
+### Methodology
+The index combines reversed DDI infrastructure and socioeconomic percentiles, library distance and availability, and research university accessibility. Each component receives 25% weight. The composite is ranked against a fixed national baseline. Published DDI measures digital divide (higher is worse); readiness is a percentile (higher is better).
 
-    st.dataframe(
-        active_libraries[
-            [
-                "LIBNAME",
-                "STABR",
-                "CNTY",
-                "CITY",
-                "ADDRESS",
-                "LATITUDE",
-                "LONGITUD"
-            ]
-        ],
-        use_container_width=True,
-        hide_index=True
-    )
+### Limitations
+This is a 2024-centered assessment, not a strictly 2024 dataset. Year settings document source vintages and do not automatically filter data. Scenario distances use representative county points and straight-line distances, not population-weighted travel distances. Library density uses households as a proxy. Accessibility changes use local proxy ranks to adjust national baseline components. Results are not causal estimates or forecasts. University classification may use a proxy when research classifications are unavailable.
 
-    st.download_button(
-        label="Download Active Library Data",
-        data=active_libraries.to_csv(index=False),
-        file_name="active_libraries.csv",
-        mime="text/csv"
-    )
-
-# ==========================================
-# COLLEGE DATA TABLE
-# ==========================================
-
-with college_tab:
-
-    st.dataframe(
-        active_colleges[
-            [
-                "INSTNM",
-                "STABBR",
-                "COUNTYNM",
-                "CITY",
-                "ADDR",
-                "LATITUDE",
-                "LONGITUD"
-            ]
-        ],
-        use_container_width=True,
-        hide_index=True
-    )
-
-    st.download_button(
-        label="Download Active College Data",
-        data=active_colleges.to_csv(index=False),
-        file_name="active_colleges.csv",
-        mime="text/csv"
-    )
-
-# ==========================================
-# LITERACY DATA TABLE
-# ==========================================
-
-with literacy_tab:
-
-    literacy_display = filtered_literacy.merge(
-        county_reference[
-            ["FIPS", "COUNTY"]
-        ],
-        on="FIPS",
-        how="left"
-    )
-
-    literacy_display = literacy_display[
-        [
-            "FIPS",
-            "COUNTY",
-            "LOW_LITERACY_PCT",
-            "LEVEL_2_PCT",
-            "LEVEL_3_PLUS_PCT",
-            "Lit_A"
-        ]
-    ].rename(columns={
-        "FIPS": "County FIPS",
-        "COUNTY": "County",
-        "LOW_LITERACY_PCT": "Level 1 or Below (%)",
-        "LEVEL_2_PCT": "Level 2 (%)",
-        "LEVEL_3_PLUS_PCT": "Level 3 or Above (%)",
-        "Lit_A": "Average Literacy Score"
-    })
-
-    st.dataframe(
-        literacy_display,
-        use_container_width=True,
-        hide_index=True
-    )
-
-    st.download_button(
-        label="Download Literacy Data",
-        data=filtered_literacy.to_csv(index=False),
-        file_name="filtered_adult_literacy.csv",
-        mime="text/csv"
-    )
-
-# ==========================================
-# REMOVED RESOURCES TABLE
-# ==========================================
-
-with removed_tab:
-
-    removed_libraries_df = baseline_libraries[
-        baseline_libraries["RESOURCE_ID"].isin(
-            st.session_state.removed_libraries
-        )
-    ]
-
-    removed_colleges_df = baseline_colleges[
-        baseline_colleges["RESOURCE_ID"].isin(
-            st.session_state.removed_colleges
-        )
-    ]
-
-    st.subheader("Removed Public Libraries")
-
-    if removed_libraries_df.empty:
-
-        st.info("No libraries removed in this region.")
-
-    else:
-
-        st.dataframe(
-            removed_libraries_df[
-                ["LIBNAME", "STABR", "CNTY", "CITY"]
-            ],
-            hide_index=True,
-            use_container_width=True
-        )
-
-    st.subheader("Removed Colleges and Universities")
-
-    if removed_colleges_df.empty:
-
-        st.info("No colleges removed in this region.")
-
-    else:
-
-        st.dataframe(
-            removed_colleges_df[
-                ["INSTNM", "STABBR", "COUNTYNM", "CITY"]
-            ],
-            hide_index=True,
-            use_container_width=True
-        )
-
-# ==========================================
-# DATA SOURCES AND METHODOLOGY
-# ==========================================
-
-st.divider()
-
-with st.expander("Data Sources and Methodology"):
-
-    st.markdown("""
-    ### Public Libraries
-
-    Institute of Museum and Library Services (IMLS).
-    Public Libraries Survey, FY2024.
-
-    ### Colleges and Universities
-
-    National Center for Education Statistics (NCES).
-    Integrated Postsecondary Education Data System
-    (IPEDS), Institutional Directory, 2024.
-
-    ### Adult Literacy
-
-    Programme for the International Assessment of
-    Adult Competencies (PIAAC).
-
-    County-level indirect estimates based on
-    2012, 2014, and 2017 data.
-
-    ### County Boundaries
-
-    United States Census Bureau.
-    2020 Cartographic Boundary Files.
-
-    ### Resource Simulation
-
-    Baseline resources represent original institutions
-    within the selected geographic region.
-
-    Active resources represent institutions remaining
-    after user-defined removals.
-
-    Removed resources are stored in the current session
-    and do not modify the original datasets.
-
-    Resource removal does not currently change the
-    observed literacy estimates.
-
-    ### AI Readiness
-
-    Educational resource availability and adult literacy
-    are potential indicators of AI readiness, rather
-    than direct measurements of AI proficiency.
-    """)
-
-st.caption(
-    "AI Readiness Dashboard | University of Michigan "
-    "Master of Applied Data Science — Capstone Project"
-)
+### Sources
+- [Purdue Digital Divide Index](https://pcrd.purdue.edu/)
+- [ACS](https://www.census.gov/programs-surveys/acs)
+- [FCC National Broadband Map](https://broadbandmap.fcc.gov/)
+- [IMLS Public Libraries Survey](https://www.imls.gov/research-evaluation/data-collection/public-libraries-survey)
+- [IPEDS](https://nces.ed.gov/ipeds/)
+- [PIAAC](https://nces.ed.gov/surveys/piaac/)
+- [Census BTOS](https://www.census.gov/hfp/btos/)
+- [Census cartographic boundaries](https://www.census.gov/geographies/mapping-files/time-series/geo/cartographic-boundary.html)
+""")
+    st.dataframe(dataset_years, hide_index=True)
+    st.caption("BTOS: 2023–2026 context; not a direct input to the four-component scenario score.")
+    st.write("University method:", university_method)
