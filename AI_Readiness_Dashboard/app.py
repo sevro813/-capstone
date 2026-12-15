@@ -28,12 +28,11 @@ st.title("AI Readiness Dashboard")
 # document the data vintages; they do not filter or update the CSV files.
 
 REFERENCE_YEAR = 2024
-DDI_YEAR = 2018
+DDI_YEAR = 2024
 ACS_YEAR = 2024
 FCC_YEAR = 2025
 IMLS_YEAR = 2024
 IPEDS_YEAR = 2024
-PIAAC_YEARS = (2012, 2017)
 
 # Keep track of the years represented by the datasets.
 # The reference year does not change the original data.
@@ -46,16 +45,14 @@ dataset_years = pd.DataFrame({
         "ACS",
         "FCC Broadband",
         "Public Libraries",
-        "Colleges and Universities",
-        "Adult Literacy"
+        "Colleges and Universities"
     ],
     "Year": [
         DDI_YEAR,
         "2020-2024",
         FCC_YEAR,
         IMLS_YEAR,
-        "2024-2025",
-        "2012-2017"
+        "2024-2025"
     ]
 })
 
@@ -78,7 +75,8 @@ PROJECT_DIR = BASE_DIR.parent
 features = pd.read_csv(
     PROJECT_DIR / "Cleaned Dataset" / "model_county_features_scaled.csv",
     dtype={"geoid": str},
-    low_memory=False
+    low_memory=False,
+    usecols=lambda column: column not in {"low_literacy", "high_literacy", "literacy_avg", "low_numeracy", "numeracy_avg"}
 )
 
 # Public libraries
@@ -354,7 +352,6 @@ MODEL_FEATURES = [
 required_columns = MODEL_FEATURES + [
     "ddi_score",
     "households",
-    "literacy_avg",
     "has_ddi"
 ]
 
@@ -751,7 +748,7 @@ with st.sidebar.form("resource_removal"):
 # Let the user choose the displayed measure, polygon opacity and marker visibility.
 # Hiding a marker does not remove the facility from the model.
 
-map_selector = SimpleNamespace(value=st.sidebar.selectbox("Map Layer", ["Simulated Readiness", "Baseline Readiness", "Readiness Change", "Published DDI", "Average Literacy (Scaled)"]))
+map_selector = SimpleNamespace(value=st.sidebar.selectbox("Map Layer", ["Simulated Readiness", "Baseline Readiness", "Readiness Change", "Published DDI"]))
 opacity_slider = SimpleNamespace(value=st.sidebar.slider("Opacity", 0.0, 1.0, 0.7))
 show_libraries = SimpleNamespace(value=st.sidebar.checkbox("Show Public Libraries", True))
 show_colleges = SimpleNamespace(value=st.sidebar.checkbox("Show Colleges and Universities", True))
@@ -943,7 +940,6 @@ def calculate_scenario():
         "Readiness Change": (
             simulated_readiness - original_readiness
         ),
-        "Average Literacy (Scaled)": state_counties["literacy_avg"],
         "Baseline Library Distance": baseline_library_distance,
         "Modified Library Distance": modified_library_distance,
         "Baseline University Distance": baseline_university_distance,
@@ -1015,16 +1011,6 @@ def create_color_scale():
             caption="Readiness Change"
         )
 
-    # Show standardized literacy values, not raw literacy percentages.
-    elif map_selector.value == "Average Literacy (Scaled)":
-
-        return LinearColormap(
-            colors=["red", "yellow", "green"],
-            vmin=-3,
-            vmax=3,
-            caption="Standardized Average Adult Literacy"
-        )
-
     # Reverse the color direction because a larger digital divide score is unfavorable.
     elif map_selector.value == "Published DDI":
 
@@ -1071,7 +1057,6 @@ def create_map(results, active_libraries, active_colleges):
         "Baseline Readiness",
         "Simulated Readiness",
         "Readiness Change",
-        "Average Literacy (Scaled)",
         "Baseline Libraries",
         "Active Libraries",
         "Removed Libraries",
@@ -1163,7 +1148,6 @@ def create_map(results, active_libraries, active_colleges):
                 "Baseline Readiness:",
                 "Simulated Readiness:",
                 "Readiness Change:",
-                "Average Literacy (Scaled):",
                 "Original Libraries:",
                 "Active Libraries:",
                 "Removed Libraries:",
@@ -1468,7 +1452,6 @@ This is a 2024-centered assessment, not a strictly 2024 dataset. Year settings d
 - [FCC National Broadband Map](https://broadbandmap.fcc.gov/)
 - [IMLS Public Libraries Survey](https://www.imls.gov/research-evaluation/data-collection/public-libraries-survey)
 - [IPEDS](https://nces.ed.gov/ipeds/)
-- [PIAAC](https://nces.ed.gov/surveys/piaac/)
 - [Census BTOS](https://www.census.gov/hfp/btos/)
 - [Census cartographic boundaries](https://www.census.gov/geographies/mapping-files/time-series/geo/cartographic-boundary.html)
 """)
